@@ -5,7 +5,7 @@ gemspec
 group :test do
   gem "rake"
   gem "rspec", "~> 3.13"
-  gem "webmock", "~> 3.19"
+  gem "webmock", "~> 4.0"
 end
 
 group :cookstyle do
