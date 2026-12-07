@@ -14,6 +14,6 @@
 module Kitchen
   module Driver
     # Version string for the kitchen-hetzner gem.
-    HETZNER_VERSION = "0.2.1".freeze
+    HETZNER_VERSION = "0.2.2".freeze
   end
 end

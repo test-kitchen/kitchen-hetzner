@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.2](https://github.com/test-kitchen/kitchen-hetzner/compare/kitchen-hetzner/v0.2.1...kitchen-hetzner/v0.2.2) (2026-12-07)
+
+
+### Bug Fixes
+
+* allow Test Kitchen 5 ([89e1326](https://github.com/test-kitchen/kitchen-hetzner/commit/89e13264ee57fbdc3a1e71f856da3b9618d730e7))
+
 ## [0.2.1](https://github.com/test-kitchen/kitchen-hetzner/compare/kitchen-hetzner/v0.2.0...kitchen-hetzner/v0.2.1) (2026-08-24)
 
 
