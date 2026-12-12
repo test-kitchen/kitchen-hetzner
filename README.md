@@ -103,7 +103,8 @@ kitchen test
 | `server_name` | generated | Override the generated server name. |
 | `username` | `root` | SSH user. |
 | `port` | `22` | SSH port. |
-| `server_ready_timeout` | `600` | Seconds to wait for the create action to finish. |
+| `server_ready_timeout` | `600` | Seconds to wait for server creation or snapshot publication. |
+| `image_publish` | `nil` | Opt in at create time to [publish a private snapshot](docs/publishing.md) from a verified, prepared and stopped Linux server. |
 | `api_url` | `https://api.hetzner.cloud/v1` | API root, mainly useful for testing. |
 
 Run `kitchen diagnose` to see the fully resolved configuration for an instance.
@@ -131,6 +132,10 @@ platforms:
 ```
 
 Run `hcloud image list` to see what your project can boot.
+
+With a version of Kitchen that supports `kitchen publish`, you can also
+[build and verify a reusable snapshot](docs/publishing.md). The driver
+retains the stopped source until you explicitly run `kitchen destroy`.
 
 ## Examples
 
@@ -221,9 +226,8 @@ hcloud server list -l created_by=test-kitchen
 
 ## Using Chef instead of Cinc
 
-The examples above use Cinc, but this driver is provisioner-agnostic — it only
-creates and destroys servers. To use Chef Infra, swap the provisioner and
-verifier:
+The driver works with any provisioner. To use Chef Infra, swap the
+provisioner and verifier:
 
 ```yaml
 provisioner:

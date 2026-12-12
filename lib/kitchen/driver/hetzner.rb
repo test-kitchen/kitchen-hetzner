@@ -23,6 +23,8 @@ require_relative "hcloud/api_error"
 require_relative "hcloud/client"
 require_relative "hcloud/image_map"
 require_relative "hcloud/ssh_key"
+require_relative "hcloud/snapshot_builder"
+require_relative "hcloud/snapshot_publisher"
 
 module Kitchen
   # Test Kitchen's driver plugins.
@@ -70,6 +72,8 @@ module Kitchen
       default_config :labels, {}
       default_config :api_url, Hcloud::Client::API_ROOT
       default_config :server_ready_timeout, Hcloud::Client::ACTION_TIMEOUT
+      default_config :image_publish, nil
+      sensitive_config :hetzner_token, :user_data if respond_to?(:sensitive_config)
 
       default_config :hetzner_token do
         ENV["HCLOUD_TOKEN"] || ENV["HETZNER_TOKEN"]
@@ -90,25 +94,43 @@ module Kitchen
       # Safe to call repeatedly: if state already records a server, this is a
       # no-op, which is what Test Kitchen relies on when re-running `create`.
       #
-      # If any step fails after resources exist, they are torn down before the
-      # error propagates so that a failed create does not leak a running server.
+      # Clean up failed creates only when builder ownership can be confirmed.
       #
       # @param state [Hash] mutable instance state
       # @return [void]
       # @raise [Kitchen::ActionFailed] if the server could not be created
       def create(state)
+        prior = state[:hetzner_image_source]
+        if state.key?(:hetzner_image_source) && !(prior.is_a?(Hash) && prior[:complete] == true && state[:server_id])
+          raise ActionFailed, "Previous builder create incomplete. Inspect the project before retrying"
+        end
+
         return if state[:server_id]
 
         validate_platform!
+        unless config[:image_publish].nil?
+          builder = Hcloud::SnapshotBuilder.new(config, instance, state, config[:server_name] || unique_name(instance.name))
+        end
 
         begin
-          ssh_key_ids = provision_ssh_key(state)
-          provision_server(state, ssh_key_ids)
+          ssh_key_ids = provision_ssh_key(state, builder)
+          provision_server(state, ssh_key_ids, builder)
           await_ssh(state)
+          builder&.complete!
         rescue Hcloud::ApiError, Kitchen::ActionFailed => e
           cleanup_after_failed_create(state)
           raise Kitchen::ActionFailed, e.message
         end
+      end
+
+      # Publish a verified, prepared and stopped Linux server in its project.
+      #
+      # @return [Hash] the exact image option for a fresh create
+      def publish(state)
+        source = Hcloud::SnapshotSource.new(config, instance, state)
+        id = Hcloud::SnapshotPublisher.new(client, source).publish(state, config, instance)
+        info("Published Hetzner snapshot. Use image: #{id} in the same project.")
+        { image: id }
       end
 
       # Destroys the Hetzner server and any SSH key this driver created.
@@ -121,17 +143,13 @@ module Kitchen
       # @return [void]
       # @raise [Kitchen::ActionFailed] if the API rejects the deletion
       def destroy(state)
-        if state[:server_id]
-          info("Destroying Hetzner server <#{state[:server_id]}>...")
-          deleted = with_api_errors { client.delete_server(state[:server_id]) }
-          info(deleted ? "Hetzner server <#{state[:server_id]}> destroyed." : "Hetzner server <#{state[:server_id]}> was already gone.")
+        if state.key?(:hetzner_image_source)
+          source = Hcloud::SnapshotSource.new(config, instance, state)
+          with_api_errors { source.cleanup(client) { |present| destroy_server(state, present) } }
+          state.delete(:hetzner_image_source)
+        else
+          destroy_server(state)
         end
-
-        destroy_ephemeral_key(state)
-
-        state.delete(:server_id)
-        state.delete(:server_name)
-        state.delete(:hostname)
       end
 
       # Reports whether the backing server is live.
@@ -216,8 +234,9 @@ module Kitchen
       # state so that {#destroy} can remove it later.
       #
       # @param state [Hash] mutable instance state
+      # @param builder [Hcloud::SnapshotBuilder, nil] opt-in source identity
       # @return [Array<String, Integer>] SSH key names or IDs to inject
-      def provision_ssh_key(state)
+      def provision_ssh_key(state, builder)
         configured = Array(config[:ssh_keys]).compact
         return configured unless configured.empty?
 
@@ -226,6 +245,7 @@ module Kitchen
         path = ephemeral_key_path
 
         debug("Generating an ephemeral SSH keypair at #{path}")
+        builder&.record_key(key, path)
         key.write(path)
 
         created = with_api_errors do
@@ -246,9 +266,12 @@ module Kitchen
       #
       # @param state [Hash] mutable instance state
       # @param ssh_key_ids [Array<String, Integer>] keys to inject
+      # @param builder [Hcloud::SnapshotBuilder, nil] opt-in source identity
       # @return [void]
-      def provision_server(state, ssh_key_ids)
-        name = config[:server_name] || unique_name(instance.name)
+      def provision_server(state, ssh_key_ids, builder)
+        name = builder&.name || config[:server_name] || unique_name(instance.name)
+        labels = server_labels
+        labels.merge!(base_labels, "kitchen_builder" => builder.owner) if builder
 
         info("Creating Hetzner server #{name} (#{config[:server_type]}, #{config[:image]}, #{config[:location]})...")
 
@@ -260,16 +283,19 @@ module Kitchen
             location: config[:location],
             ssh_keys: ssh_key_ids,
             user_data: config[:user_data],
-            labels: server_labels
+            labels: labels
           )
         end
 
         server = response["server"]
+        builder&.record_server(server, response["action"])
         state[:server_id] = server["id"]
         state[:server_name] = server["name"]
 
         with_api_errors do
-          client.wait_for_action(response["action"], timeout: config[:server_ready_timeout])
+          client.wait_for_action(response["action"], timeout: config[:server_ready_timeout]) do |action|
+            builder&.check_action!(action)
+          end
         end
 
         state[:hostname] = public_ip(server) || public_ip(with_api_errors { client.server(server["id"]) })
@@ -295,6 +321,20 @@ module Kitchen
         info("Hetzner instance <#{state[:server_id]}> ready.")
       end
 
+      # Delete only the recorded server and driver-generated key.
+      def destroy_server(state, present = true)
+        if present && state[:server_id]
+          info("Destroying Hetzner server <#{state[:server_id]}>...")
+          deleted = with_api_errors { client.delete_server(state[:server_id]) }
+          info(deleted ? "Hetzner server <#{state[:server_id]}> destroyed." : "Hetzner server <#{state[:server_id]}> was already gone.")
+        end
+
+        destroy_ephemeral_key(state)
+        state.delete(:server_id)
+        state.delete(:server_name)
+        state.delete(:hostname)
+      end
+
       # Best-effort teardown of resources left behind by a failed create.
       #
       # Any error here is logged and swallowed: the caller is already raising a
@@ -316,15 +356,22 @@ module Kitchen
       # @param state [Hash] mutable instance state
       # @return [void]
       def destroy_ephemeral_key(state)
-        key_id = state.delete(:hetzner_ssh_key_id)
-        path = state.delete(:ssh_key)
+        key_id = state[:hetzner_ssh_key_id]
+        path = state[:ssh_key]
 
         if key_id
           debug("Deleting ephemeral Hetzner SSH key <#{key_id}>")
           with_api_errors { client.delete_ssh_key(key_id) }
         end
 
-        File.delete(path) if key_id && path && File.exist?(path)
+        if key_id && path
+          builder = state[:hetzner_image_source]
+          Hcloud::SshKey.verify_file!(path, builder[:key_fingerprint]) if builder
+          File.delete(path) if File.exist?(path)
+        end
+
+        state.delete(:hetzner_ssh_key_id)
+        state.delete(:ssh_key)
       end
 
       # Extracts the public IPv4 address from a server hash.
@@ -385,8 +432,7 @@ module Kitchen
       #
       # @return [String] an absolute path inside the kitchen cache directory
       def ephemeral_key_path
-        root = config[:kitchen_root] || Dir.pwd
-        File.join(root, ".kitchen", "hetzner", "#{instance.name}.pem")
+        Hcloud::SshKey.path(config[:kitchen_root], instance.name)
       end
 
       # Collects every server ID recorded in local Test Kitchen state files.

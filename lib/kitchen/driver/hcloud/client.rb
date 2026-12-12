@@ -110,7 +110,7 @@ module Kitchen
           body = {
             name: name,
             server_type: server_type,
-            image: image,
+            image: image.is_a?(Integer) ? image.to_s : image,
             start_after_create: true,
           }
           body[:location] = location if location
@@ -124,10 +124,14 @@ module Kitchen
         # Fetches a single server.
         #
         # @param id [Integer, String] the server ID
+        # @param strict [Boolean] distinguish malformed responses from a 404
         # @return [Hash, nil] the server hash, or `nil` if it no longer exists
         # @raise [ApiError] for any error other than a missing server
-        def server(id)
-          request(:get, "/servers/#{id}")["server"]
+        def server(id, strict: false)
+          server = request(:get, "/servers/#{id}")["server"]
+          raise ApiError, "Incomplete Hetzner server response" if strict && !server.is_a?(Hash)
+
+          server
         rescue ApiError => e
           raise unless e.status == 404
 
@@ -162,6 +166,32 @@ module Kitchen
           query = {}
           query[:label_selector] = label_selector if label_selector
           paginate("/servers", "servers", query)
+        end
+
+        # Submits a snapshot exactly once. Even a 503 or a lost connection
+        # can leave a billable image behind. Only retry reads.
+        #
+        # @return [Hash] the image and action
+        def create_snapshot(server_id, description:, labels:)
+          body = { type: "snapshot", description: description, labels: labels }
+          path = "/servers/#{server_id}/actions/create_image"
+          response = execute(:post, path, body, {})
+          handle(response, :post, path)
+        rescue *RETRIABLE_EXCEPTIONS
+          raise ApiError, "Hetzner snapshot submission interrupted"
+        end
+
+        # Snapshot descriptions are neither unique nor searchable by name.
+        # Never interpret an incomplete list as evidence of absence.
+        #
+        # @return [Array<Hash>] project snapshots across all pages
+        def snapshots
+          paginate("/images", "images", { type: "snapshot", include_deprecated: true }, strict: true)
+        end
+
+        # @return [Hash] the exact image, including its current status
+        def image(id)
+          request(:get, "/images/#{id}")["image"]
         end
 
         # Uploads an SSH public key to the project.
@@ -205,6 +235,7 @@ module Kitchen
         # @param action_hash [Hash] an action as returned by another API call
         # @param timeout [Integer] seconds to wait before giving up
         # @param interval [Integer] seconds between polls
+        # @yield [Hash] each fetched action for optional identity validation
         # @return [Hash] the completed action
         # @raise [ApiError] if the action fails or does not finish in time
         def wait_for_action(action_hash, timeout: ACTION_TIMEOUT, interval: ACTION_INTERVAL)
@@ -224,6 +255,7 @@ module Kitchen
 
             @sleeper.call(interval)
             current = action(current["id"])
+            yield current if block_given?
           end
 
           return current if current["status"] == "success"
@@ -243,13 +275,21 @@ module Kitchen
         # @param path [String] the API path
         # @param key [String] the response key holding the collection
         # @param query [Hash] additional query parameters
+        # @param strict [Boolean] reject incomplete or cyclic pages
         # @return [Array<Hash>] the combined results
-        def paginate(path, key, query = {})
+        def paginate(path, key, query = {}, strict: false)
           results = []
           page = 1
 
           loop do
             response = request(:get, path, query: query.merge(page: page, per_page: PER_PAGE))
+            if strict
+              pagination = response.dig("meta", "pagination")
+              unless response[key].is_a?(Array) && pagination.is_a?(Hash) && pagination["page"] == page &&
+                  pagination.key?("next_page") && [nil, page + 1].include?(pagination["next_page"])
+                raise ApiError, "Incomplete Hetzner pagination"
+              end
+            end
             results.concat(response[key] || [])
 
             next_page = response.dig("meta", "pagination", "next_page")
@@ -290,16 +330,16 @@ module Kitchen
         # @param response [Net::HTTPResponse] the raw response
         # @param method [Symbol] the HTTP method, for error messages
         # @param path [String] the API path, for error messages
-        # @param attempt [Integer] the current attempt number
+        # @param attempt [Integer, nil] current attempt, nil disables retries
         # @return [Hash] the parsed body
         # @raise [ApiError] if the response is an unrecoverable error
-        def handle(response, method, path, attempt)
+        def handle(response, method, path, attempt = nil)
           status = response.code.to_i
           parsed = parse_body(response.body)
 
           return parsed if status.between?(200, 299)
 
-          if RETRIABLE_STATUSES.include?(status) && attempt <= @max_retries
+          if attempt && RETRIABLE_STATUSES.include?(status) && attempt <= @max_retries
             backoff(attempt, "HTTP #{status}", retry_after: response["retry-after"])
             raise RetryRequested
           end
@@ -382,7 +422,8 @@ module Kitchen
         def parse_body(body)
           return {} if body.nil? || body.strip.empty?
 
-          JSON.parse(body)
+          parsed = JSON.parse(body)
+          parsed.is_a?(Hash) ? parsed : {}
         rescue JSON::ParserError
           {}
         end

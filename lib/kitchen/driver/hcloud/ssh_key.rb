@@ -50,6 +50,31 @@ module Kitchen
           new(OpenSSL::PKey::RSA.new(bits))
         end
 
+        # @return [String] the instance's driver-managed private key path
+        def self.path(root, instance_name)
+          File.join(root || Dir.pwd, ".kitchen", "hetzner", "#{instance_name}.pem")
+        end
+
+        # Fingerprint the exact bytes generated in memory, before the file
+        # can be replaced. Never store the private key itself in state.
+        def fingerprint
+          OpenSSL::Digest.hexdigest("SHA256", rsa.to_pem)
+        end
+
+        # Refuse a replacement, including a symlink to a copy of the key.
+        def self.verify_file!(path, fingerprint)
+          matches = File.open(path, File::RDONLY | File::NOFOLLOW | File::NONBLOCK) do |file|
+            next false unless file.stat.file?
+
+            digest = OpenSSL::Digest.new("SHA256")
+            file.binmode.each(8192) { |chunk| digest.update(chunk) }
+            digest.hexdigest == fingerprint
+          end
+          raise ActionFailed, "The generated SSH key identity has changed. Check the local key and state" unless matches
+        rescue SystemCallError, IOError
+          raise ActionFailed.new("Cannot verify the generated SSH key identity. Check the local key and state", nil), cause: nil
+        end
+
         # Renders the public key in OpenSSH `authorized_keys` format.
         #
         # The wire format is a base64-encoded blob of three SSH strings: the
