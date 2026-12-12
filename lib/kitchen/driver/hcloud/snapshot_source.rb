@@ -70,6 +70,7 @@ module Kitchen
             raise ActionFailed, "Missing or changed builder identity. Create a new source with image_publish configured"
           end
 
+          SshKey.verify_file!(identity[:path], identity[:key_fingerprint])
           @journal = SnapshotJournal.new(config[:kitchen_root] || Dir.pwd, identity[:request])
         end
 
@@ -118,7 +119,6 @@ module Kitchen
             yield !server.nil?
           end
         end
-
       end
     end
   end

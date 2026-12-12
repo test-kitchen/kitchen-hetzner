@@ -139,10 +139,17 @@ It never overwrites a collision. Independent publishers must use distinct
 descriptions since the API cannot reserve one atomically.
 
 Keep the original `.kitchen` directory, including the private key, state and
-`hetzner/*.json` receipt, on one machine. After a timeout or lost response,
+`hetzner/*.json` receipt, on one machine. The builder records a SHA-256
+fingerprint of its generated PEM. If the file changes, restore the original
+key securely or inspect the resources manually. The driver leaves a
+replacement file untouched.
+
+After a timeout or lost response,
 repeat `kitchen publish` with the same settings. A rejected request can be
 retried after correcting permissions or quota. An uncertain submission is
-never automatically resubmitted. The driver refuses cleanup while it may
+never automatically resubmitted. Once a validated image ID is known, retries
+can only accept that ID, even if the action is missing or unrelated.
+The driver refuses cleanup while the snapshot may
 still be running. If the receipt is missing, the result remains ambiguous
 or multiple candidates exist, inspect the server actions and snapshots by
 ID and request label in the project. Resolve ownership and completion before

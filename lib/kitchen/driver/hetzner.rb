@@ -106,7 +106,7 @@ module Kitchen
         builder = Hcloud::SnapshotSource.plan(config, instance) unless config[:image_publish].nil?
 
         begin
-          ssh_key_ids = provision_ssh_key(state)
+          ssh_key_ids = provision_ssh_key(state, builder)
           server = provision_server(state, ssh_key_ids, builder)
           await_ssh(state)
           Hcloud::SnapshotSource.record!(config, state, builder, server) if builder
@@ -227,8 +227,9 @@ module Kitchen
       # state so that {#destroy} can remove it later.
       #
       # @param state [Hash] mutable instance state
+      # @param builder [Hash, nil] opt-in source identity
       # @return [Array<String, Integer>] SSH key names or IDs to inject
-      def provision_ssh_key(state)
+      def provision_ssh_key(state, builder)
         configured = Array(config[:ssh_keys]).compact
         return configured unless configured.empty?
 
@@ -237,6 +238,7 @@ module Kitchen
         path = ephemeral_key_path
 
         debug("Generating an ephemeral SSH keypair at #{path}")
+        builder[:key_fingerprint] = key.fingerprint if builder
         key.write(path)
 
         created = with_api_errors do
@@ -353,7 +355,12 @@ module Kitchen
           with_api_errors { client.delete_ssh_key(key_id) }
         end
 
-        File.delete(path) if key_id && path && File.exist?(path)
+        if key_id && path
+          builder = state[:hetzner_image_source]
+          Hcloud::SshKey.verify_file!(path, builder[:key_fingerprint]) if builder
+          File.delete(path) if File.exist?(path)
+        end
+
         state.delete(:hetzner_ssh_key_id)
         state.delete(:ssh_key)
       end

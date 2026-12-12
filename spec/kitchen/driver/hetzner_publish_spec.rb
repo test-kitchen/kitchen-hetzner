@@ -363,4 +363,89 @@ RSpec.describe Kitchen::Driver::Hetzner, "#publish" do
     expect(a_request(:post, post_url)).to have_been_made.once
     expect(File.read(Dir[File.join(root, ".kitchen/hetzner/*.json")].fetch(0))).not_to include("fake-token")
   end
+
+  it "accepts the documented create_image action with just the source server" do
+    create_source
+    action["resources"] = [{ "type" => "server", "id" => 42 }]
+    expect(driver.publish(state)).to eq(image: 8912345678)
+  end
+
+  it "never treats a failed poweroff on the builder as a failed snapshot" do
+    create_source
+    image["status"] = "creating"
+    action.merge!("command" => "poweroff", "status" => "error", "resources" => [{ "type" => "server", "id" => 42 }])
+    expect { driver.publish(state) }.to raise_error(Kitchen::ActionFailed, /Unexpected snapshot action/)
+    expect { new_driver.destroy(state) }.to raise_error(Kitchen::ActionFailed, /unresolved/)
+    image["status"] = "available"
+    expect(new_driver.publish(state)).to eq(image: 8912345678)
+    expect(a_request(:post, post_url)).to have_been_made.once
+  end
+
+  it "requires the source even when the action lists the right image" do
+    create_source
+    action["resources"].shift
+    expect { driver.publish(state) }.to raise_error(Kitchen::ActionFailed, /Unexpected snapshot action/)
+    expect { new_driver.destroy(state) }.to raise_error(Kitchen::ActionFailed, /unresolved/)
+  end
+
+  it "rejects an unrelated command returned while polling the saved action" do
+    config[:server_ready_timeout] = 1
+    create_source
+    action["status"] = "running"
+    expect { driver.publish(state) }.to raise_error(Kitchen::ActionFailed, /timed out/)
+    stub_request(:get, "#{url}/actions/1001").to_return(json(action: action.merge("command" => "poweroff", "status" => "error")))
+    expect { new_driver.publish(state) }.to raise_error(Kitchen::ActionFailed, /Unexpected snapshot action/)
+    expect { new_driver.destroy(state) }.to raise_error(Kitchen::ActionFailed, /unresolved/)
+    expect(new_driver.publish(state)).to eq(image: 8912345678)
+  end
+
+  it "pins the first validated image even without a usable action" do
+    create_source
+    stub_request(:post, post_url).to_return do |request|
+      capture(request)
+      json({ image: image }, 201)
+    end
+    expect { driver.publish(state) }.to raise_error(Kitchen::ActionFailed, /Missing/)
+    original = image.dup
+    image["id"] = 998877
+    stub_request(:get, "#{url}/images/998877").to_return { json(image: image) }
+    stub_request(:get, image_url).to_return(json(image: original))
+    expect { new_driver.publish(state) }.to raise_error(Kitchen::ActionFailed, /collision/)
+    expect(a_request(:get, "#{url}/images/998877")).not_to have_been_made
+    expect { new_driver.destroy(state) }.to raise_error(Kitchen::ActionFailed, /unresolved/)
+    image.replace(original)
+    expect(new_driver.publish(state)).to eq(image: 8912345678)
+    expect(a_request(:post, post_url)).to have_been_made.once
+  end
+
+  it "preserves a replacement PEM and the builder state before any cloud mutation" do
+    create_source
+    original = state.dup
+    path = state.fetch(:ssh_key)
+    replacement = Kitchen::Driver::Hcloud::SshKey.generate(bits: 2048)
+    replacement.write(path)
+    stub_request(:delete, server_url).to_return(status: 204)
+    stub_request(:delete, "#{url}/ssh_keys/7").to_return(status: 204)
+    expect { new_driver.destroy(state) }.to raise_error(Kitchen::ActionFailed, /key identity/)
+    expect { driver.publish(state) }.to raise_error(Kitchen::ActionFailed, /key identity/)
+    expect(state).to eq(original)
+    expect(File.binread(path)).to eq(replacement.rsa.to_pem)
+    expect(a_request(:delete, server_url)).not_to have_been_made
+    expect(a_request(:delete, "#{url}/ssh_keys/7")).not_to have_been_made
+    expect(a_request(:post, post_url)).not_to have_been_made
+  end
+
+  it "rechecks the local key after provider deletes and refuses to unlink a replacement" do
+    create_source
+    original = state.dup
+    path = state.fetch(:ssh_key)
+    stub_request(:delete, server_url).to_return(status: 204)
+    stub_request(:delete, "#{url}/ssh_keys/7").to_return do
+      File.write(path, "replacement")
+      { status: 204 }
+    end
+    expect { driver.destroy(state) }.to raise_error(Kitchen::ActionFailed, /key identity/)
+    expect(File.read(path)).to eq("replacement")
+    expect(state).to eq(original)
+  end
 end

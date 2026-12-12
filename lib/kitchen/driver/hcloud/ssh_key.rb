@@ -55,6 +55,26 @@ module Kitchen
           File.join(root || Dir.pwd, ".kitchen", "hetzner", "#{instance_name}.pem")
         end
 
+        # Fingerprint the exact bytes generated in memory, before the file
+        # can be replaced. Never store the private key itself in state.
+        def fingerprint
+          OpenSSL::Digest::SHA256.hexdigest(rsa.to_pem)
+        end
+
+        # Refuse a replacement, including a symlink to a copy of the key.
+        def self.verify_file!(path, fingerprint)
+          File.open(path, File::RDONLY | File::NOFOLLOW | File::NONBLOCK) do |file|
+            if file.stat.file?
+              digest = OpenSSL::Digest::SHA256.new
+              file.binmode.each(8192) { |chunk| digest.update(chunk) }
+              return if digest.hexdigest == fingerprint
+            end
+          end
+          raise ActionFailed, "The generated SSH key identity has changed. Check the local key and state"
+        rescue SystemCallError, IOError
+          raise ActionFailed.new("Cannot verify the generated SSH key identity. Check the local key and state", nil), cause: nil
+        end
+
         # Renders the public key in OpenSSH `authorized_keys` format.
         #
         # The wire format is a base64-encoded blob of three SSH strings: the

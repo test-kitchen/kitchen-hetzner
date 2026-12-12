@@ -93,16 +93,18 @@ module Kitchen
           end
         end
 
-        # Record both provider IDs before polling, even if the initial action has failed.
+        # A usable image can arrive without a usable action. Pin its identity
+        # before inspecting the action so a retry cannot adopt another image.
         def submit
           response = @snapshot.submit
           id = @snapshot.verify!(response["image"])
+          @journal.save("waiting", image: id, action: nil)
           action = response["action"]
           unless action.is_a?(Hash) && action["id"].is_a?(Integer) && action["id"] > 0
             raise ActionFailed, "Missing Hetzner snapshot action. Retry kitchen publish"
           end
 
-          @journal.save("waiting", image: id, action: action["id"])
+          @journal.save("waiting", action: action["id"])
           @action = action
         rescue ApiError => e
           @journal.save("new") if [400, 401, 403, 404, 422, 429].include?(e.status)
@@ -113,8 +115,15 @@ module Kitchen
         def wait_for_action
           action = @action || @client.action(@record["action"])
           loop do
-            unless action.is_a?(Hash) && action["id"] == @record["action"] && related_action?(action)
+            unless action.is_a?(Hash) && action["id"] == @record["action"]
               raise ActionFailed, "Unexpected snapshot action"
+            end
+
+            unless related_action?(action)
+              # An unrelated action cannot prove that the snapshot failed.
+              # Keep cleanup blocked and reconcile only the pinned image.
+              @journal.save("waiting", action: nil)
+              raise ActionFailed, "Unexpected snapshot action. Retry kitchen publish to check the exact image"
             end
 
             case action["status"]
@@ -138,15 +147,18 @@ module Kitchen
           @snapshot.verify!(@snapshot.candidate, @record["image"])
         end
 
-        # Check the affected resources against the server and image in the receipt.
+        # Hetzner's create_image example lists the source server alone.
+        # If an image is also listed, it must be the one returned by the POST.
         def related_action?(action)
-          resources = action["resources"]
-          return false unless resources.is_a?(Array) && !resources.empty?
+          return false unless action["command"] == "create_image"
 
-          expected = { "server" => @source.identity[:id], "image" => @record["image"] }
-          resources.all? do |resource|
-            resource.is_a?(Hash) && expected.key?(resource["type"]) && resource["id"] == expected[resource["type"]]
-          end
+          resources = action["resources"]
+          return false unless resources.is_a?(Array) && resources.all? { |resource| resource.is_a?(Hash) }
+
+          links = resources.map { |resource| resource.values_at("type", "id") }
+          server = ["server", @source.identity[:id]]
+          image = ["image", @record["image"]]
+          links == [server] || (links.size == 2 && links.include?(server) && links.include?(image))
         end
 
         # Verify the retrieved image and detect collisions that raced the initial list.
