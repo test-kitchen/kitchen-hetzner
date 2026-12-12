@@ -23,6 +23,7 @@ require_relative "hcloud/api_error"
 require_relative "hcloud/client"
 require_relative "hcloud/image_map"
 require_relative "hcloud/ssh_key"
+require_relative "hcloud/snapshot_publisher"
 
 module Kitchen
   # Test Kitchen's driver plugins.
@@ -70,6 +71,8 @@ module Kitchen
       default_config :labels, {}
       default_config :api_url, Hcloud::Client::API_ROOT
       default_config :server_ready_timeout, Hcloud::Client::ACTION_TIMEOUT
+      default_config :image_publish, nil
+      sensitive_config :hetzner_token, :user_data if respond_to?(:sensitive_config)
 
       default_config :hetzner_token do
         ENV["HCLOUD_TOKEN"] || ENV["HETZNER_TOKEN"]
@@ -100,15 +103,27 @@ module Kitchen
         return if state[:server_id]
 
         validate_platform!
+        builder = Hcloud::SnapshotSource.plan(config, instance) unless config[:image_publish].nil?
 
         begin
           ssh_key_ids = provision_ssh_key(state)
-          provision_server(state, ssh_key_ids)
+          server = provision_server(state, ssh_key_ids, builder)
           await_ssh(state)
+          Hcloud::SnapshotSource.record!(config, state, builder, server) if builder
         rescue Hcloud::ApiError, Kitchen::ActionFailed => e
           cleanup_after_failed_create(state)
           raise Kitchen::ActionFailed, e.message
         end
+      end
+
+      # Publish a verified, prepared and stopped Linux server in its project.
+      #
+      # @return [Hash] the exact image option for a fresh create
+      def publish(state)
+        source = Hcloud::SnapshotSource.new(config, instance, state)
+        id = Hcloud::SnapshotPublisher.new(client, source).publish(state, config, instance)
+        info("Published Hetzner snapshot. Use image: #{id} in the same project.")
+        { image: id }
       end
 
       # Destroys the Hetzner server and any SSH key this driver created.
@@ -121,17 +136,13 @@ module Kitchen
       # @return [void]
       # @raise [Kitchen::ActionFailed] if the API rejects the deletion
       def destroy(state)
-        if state[:server_id]
-          info("Destroying Hetzner server <#{state[:server_id]}>...")
-          deleted = with_api_errors { client.delete_server(state[:server_id]) }
-          info(deleted ? "Hetzner server <#{state[:server_id]}> destroyed." : "Hetzner server <#{state[:server_id]}> was already gone.")
+        if state.key?(:hetzner_image_source)
+          source = Hcloud::SnapshotSource.new(config, instance, state)
+          with_api_errors { source.cleanup(client) { |present| destroy_server(state, present) } }
+          state.delete(:hetzner_image_source)
+        else
+          destroy_server(state)
         end
-
-        destroy_ephemeral_key(state)
-
-        state.delete(:server_id)
-        state.delete(:server_name)
-        state.delete(:hostname)
       end
 
       # Reports whether the backing server is live.
@@ -246,9 +257,12 @@ module Kitchen
       #
       # @param state [Hash] mutable instance state
       # @param ssh_key_ids [Array<String, Integer>] keys to inject
-      # @return [void]
-      def provision_server(state, ssh_key_ids)
+      # @param builder [Hash, nil] opt-in source identity
+      # @return [Hash] the server from the create response
+      def provision_server(state, ssh_key_ids, builder)
         name = config[:server_name] || unique_name(instance.name)
+        labels = server_labels
+        labels.merge!(base_labels, "kitchen_builder" => builder[:owner]) if builder
 
         info("Creating Hetzner server #{name} (#{config[:server_type]}, #{config[:image]}, #{config[:location]})...")
 
@@ -260,7 +274,7 @@ module Kitchen
             location: config[:location],
             ssh_keys: ssh_key_ids,
             user_data: config[:user_data],
-            labels: server_labels
+            labels: labels
           )
         end
 
@@ -283,6 +297,7 @@ module Kitchen
         end
 
         info("Hetzner server <#{state[:server_id]}> is up at #{state[:hostname]}.")
+        server
       end
 
       # Blocks until the instance's transport reports the server reachable.
@@ -293,6 +308,20 @@ module Kitchen
         info("Waiting for #{state[:hostname]} to become ready...")
         instance.transport.connection(state).wait_until_ready
         info("Hetzner instance <#{state[:server_id]}> ready.")
+      end
+
+      # Delete only the recorded server and driver-generated key.
+      def destroy_server(state, present = true)
+        if present && state[:server_id]
+          info("Destroying Hetzner server <#{state[:server_id]}>...")
+          deleted = with_api_errors { client.delete_server(state[:server_id]) }
+          info(deleted ? "Hetzner server <#{state[:server_id]}> destroyed." : "Hetzner server <#{state[:server_id]}> was already gone.")
+        end
+
+        destroy_ephemeral_key(state)
+        state.delete(:server_id)
+        state.delete(:server_name)
+        state.delete(:hostname)
       end
 
       # Best-effort teardown of resources left behind by a failed create.
@@ -316,8 +345,8 @@ module Kitchen
       # @param state [Hash] mutable instance state
       # @return [void]
       def destroy_ephemeral_key(state)
-        key_id = state.delete(:hetzner_ssh_key_id)
-        path = state.delete(:ssh_key)
+        key_id = state[:hetzner_ssh_key_id]
+        path = state[:ssh_key]
 
         if key_id
           debug("Deleting ephemeral Hetzner SSH key <#{key_id}>")
@@ -325,6 +354,8 @@ module Kitchen
         end
 
         File.delete(path) if key_id && path && File.exist?(path)
+        state.delete(:hetzner_ssh_key_id)
+        state.delete(:ssh_key)
       end
 
       # Extracts the public IPv4 address from a server hash.
@@ -385,8 +416,7 @@ module Kitchen
       #
       # @return [String] an absolute path inside the kitchen cache directory
       def ephemeral_key_path
-        root = config[:kitchen_root] || Dir.pwd
-        File.join(root, ".kitchen", "hetzner", "#{instance.name}.pem")
+        Hcloud::SshKey.path(config[:kitchen_root], instance.name)
       end
 
       # Collects every server ID recorded in local Test Kitchen state files.

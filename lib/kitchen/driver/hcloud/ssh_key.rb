@@ -50,6 +50,11 @@ module Kitchen
           new(OpenSSL::PKey::RSA.new(bits))
         end
 
+        # @return [String] the instance's driver-managed private key path
+        def self.path(root, instance_name)
+          File.join(root || Dir.pwd, ".kitchen", "hetzner", "#{instance_name}.pem")
+        end
+
         # Renders the public key in OpenSSH `authorized_keys` format.
         #
         # The wire format is a base64-encoded blob of three SSH strings: the
