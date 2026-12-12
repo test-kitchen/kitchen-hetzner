@@ -23,6 +23,7 @@ require_relative "hcloud/api_error"
 require_relative "hcloud/client"
 require_relative "hcloud/image_map"
 require_relative "hcloud/ssh_key"
+require_relative "hcloud/snapshot_builder"
 require_relative "hcloud/snapshot_publisher"
 
 module Kitchen
@@ -93,23 +94,29 @@ module Kitchen
       # Safe to call repeatedly: if state already records a server, this is a
       # no-op, which is what Test Kitchen relies on when re-running `create`.
       #
-      # If any step fails after resources exist, they are torn down before the
-      # error propagates so that a failed create does not leak a running server.
+      # Clean up failed creates only when builder ownership can be confirmed.
       #
       # @param state [Hash] mutable instance state
       # @return [void]
       # @raise [Kitchen::ActionFailed] if the server could not be created
       def create(state)
+        prior = state[:hetzner_image_source]
+        if state.key?(:hetzner_image_source) && !(prior.is_a?(Hash) && prior[:complete] == true && state[:server_id])
+          raise ActionFailed, "Previous builder create incomplete. Inspect the project before retrying"
+        end
+
         return if state[:server_id]
 
         validate_platform!
-        builder = Hcloud::SnapshotSource.plan(config, instance) unless config[:image_publish].nil?
+        unless config[:image_publish].nil?
+          builder = Hcloud::SnapshotBuilder.new(config, instance, state, config[:server_name] || unique_name(instance.name))
+        end
 
         begin
           ssh_key_ids = provision_ssh_key(state, builder)
-          server = provision_server(state, ssh_key_ids, builder)
+          provision_server(state, ssh_key_ids, builder)
           await_ssh(state)
-          Hcloud::SnapshotSource.record!(config, state, builder, server) if builder
+          builder&.complete!
         rescue Hcloud::ApiError, Kitchen::ActionFailed => e
           cleanup_after_failed_create(state)
           raise Kitchen::ActionFailed, e.message
@@ -227,7 +234,7 @@ module Kitchen
       # state so that {#destroy} can remove it later.
       #
       # @param state [Hash] mutable instance state
-      # @param builder [Hash, nil] opt-in source identity
+      # @param builder [Hcloud::SnapshotBuilder, nil] opt-in source identity
       # @return [Array<String, Integer>] SSH key names or IDs to inject
       def provision_ssh_key(state, builder)
         configured = Array(config[:ssh_keys]).compact
@@ -238,7 +245,7 @@ module Kitchen
         path = ephemeral_key_path
 
         debug("Generating an ephemeral SSH keypair at #{path}")
-        builder[:key_fingerprint] = key.fingerprint if builder
+        builder&.record_key(key, path)
         key.write(path)
 
         created = with_api_errors do
@@ -259,12 +266,12 @@ module Kitchen
       #
       # @param state [Hash] mutable instance state
       # @param ssh_key_ids [Array<String, Integer>] keys to inject
-      # @param builder [Hash, nil] opt-in source identity
-      # @return [Hash] the server from the create response
+      # @param builder [Hcloud::SnapshotBuilder, nil] opt-in source identity
+      # @return [void]
       def provision_server(state, ssh_key_ids, builder)
-        name = config[:server_name] || unique_name(instance.name)
+        name = builder&.name || config[:server_name] || unique_name(instance.name)
         labels = server_labels
-        labels.merge!(base_labels, "kitchen_builder" => builder[:owner]) if builder
+        labels.merge!(base_labels, "kitchen_builder" => builder.owner) if builder
 
         info("Creating Hetzner server #{name} (#{config[:server_type]}, #{config[:image]}, #{config[:location]})...")
 
@@ -281,11 +288,14 @@ module Kitchen
         end
 
         server = response["server"]
+        builder&.record_server(server, response["action"])
         state[:server_id] = server["id"]
         state[:server_name] = server["name"]
 
         with_api_errors do
-          client.wait_for_action(response["action"], timeout: config[:server_ready_timeout])
+          client.wait_for_action(response["action"], timeout: config[:server_ready_timeout]) do |action|
+            builder&.check_action!(action)
+          end
         end
 
         state[:hostname] = public_ip(server) || public_ip(with_api_errors { client.server(server["id"]) })
@@ -299,7 +309,6 @@ module Kitchen
         end
 
         info("Hetzner server <#{state[:server_id]}> is up at #{state[:hostname]}.")
-        server
       end
 
       # Blocks until the instance's transport reports the server reachable.

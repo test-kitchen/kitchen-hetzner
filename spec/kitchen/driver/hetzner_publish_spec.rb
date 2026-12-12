@@ -48,12 +48,19 @@ RSpec.describe Kitchen::Driver::Hetzner, "#publish" do
     json(images: items, meta: { pagination: { page: number, next_page: following } })
   end
 
-  def create_source
+  def stub_builder_create
     stub_request(:post, "#{url}/ssh_keys").to_return(json({ ssh_key: { id: 7 } }, 201))
     stub_request(:post, "#{url}/servers").to_return do |request|
-      source["labels"] = JSON.parse(request.body).fetch("labels")
-      json({ server: source.merge("status" => "initializing"), action: action_payload }, 201)
+      source.merge!(JSON.parse(request.body).slice("name", "labels"))
+      server = source.merge("status" => "initializing")
+      creation = action_payload("resources" => [{ "type" => "server", "id" => 42 }])
+      yield server, creation if block_given?
+      json({ server: server, action: creation }, 201)
     end
+  end
+
+  def create_source
+    stub_builder_create
     driver.create(state)
     state.merge!(last_action: "verify", last_action_id: SecureRandom.uuid, instance_session_id: SecureRandom.uuid)
     settings[:prepared_linux] = true
@@ -447,5 +454,85 @@ RSpec.describe Kitchen::Driver::Hetzner, "#publish" do
     expect { driver.destroy(state) }.to raise_error(Kitchen::ActionFailed, /key identity/)
     expect(File.read(path)).to eq("replacement")
     expect(state).to eq(original)
+  end
+
+  it "never deletes an unrelated server returned with a failed create action" do
+    stub_builder_create do |server, creation|
+      receipt = JSON.parse(File.read(Dir[File.join(root, ".kitchen/hetzner/*.json")].fetch(0)))
+      expect(receipt).to include("name" => server["name"], "owner" => server["labels"]["kitchen_builder"])
+      server["id"] = 99
+      creation["status"] = "error"
+    end
+    stub_request(:delete, "#{url}/servers/99").to_return(status: 204)
+    stub_request(:delete, "#{url}/ssh_keys/7").to_return(status: 204)
+    expect { driver.create(state) }.to raise_error(Kitchen::ActionFailed)
+    expect(a_request(:delete, "#{url}/servers/99")).not_to have_been_made
+    expect(a_request(:delete, "#{url}/ssh_keys/7")).not_to have_been_made
+    expect(state).not_to have_key(:server_id)
+    expect(state[:hetzner_image_source]).to include(owner: source["labels"]["kitchen_builder"], name: source["name"])
+    expect { new_driver.destroy(state) }.to raise_error(Kitchen::ActionFailed, /identity/)
+    expect { new_driver.create(state) }.to raise_error(Kitchen::ActionFailed, /incomplete/)
+    expect(File).to exist(state[:ssh_key])
+  end
+
+  it "preserves an uncertain create and its key when the live server has a different owner" do
+    stub_builder_create { |_server, creation| creation["status"] = "error" }
+    stub_request(:get, server_url).to_return { json(server: source.merge("labels" => {})) }
+    stub_request(:delete, server_url).to_return(status: 204)
+    stub_request(:delete, "#{url}/ssh_keys/7").to_return(status: 204)
+    expect { driver.create(state) }.to raise_error(Kitchen::ActionFailed)
+    expect(a_request(:get, server_url)).to have_been_made.once
+    expect(a_request(:delete, server_url)).not_to have_been_made
+    expect(state).to include(server_id: 42, hetzner_ssh_key_id: 7)
+    expect { new_driver.destroy(state) }.to raise_error(Kitchen::ActionFailed, /ownership/)
+    expect(File).to exist(state[:ssh_key])
+  end
+
+  it "checks ownership before cleaning up a confirmed builder on SSH failure" do
+    stub_builder_create
+    allow(instance.transport.connection).to receive(:wait_until_ready).and_raise(Kitchen::ActionFailed, "unreachable")
+    stub_request(:delete, server_url).to_return(status: 204)
+    stub_request(:delete, "#{url}/ssh_keys/7").to_return(status: 204)
+    expect { driver.create(state) }.to raise_error(Kitchen::ActionFailed, /unreachable/)
+    expect(a_request(:get, server_url)).to have_been_made.once
+    expect(a_request(:delete, server_url)).to have_been_made.once
+    expect(state).not_to have_key(:hetzner_image_source)
+    expect(state).not_to have_key(:server_id)
+  end
+
+  it "refuses a malformed server ID before using it in a request path" do
+    stub_builder_create do |server, creation|
+      server["id"] = creation["resources"].first["id"] = "42/../99"
+    end
+    expect { driver.create(state) }.to raise_error(Kitchen::ActionFailed, /identity/)
+    expect(state).not_to have_key(:server_id)
+    expect(state).to have_key(:hetzner_image_source)
+  end
+
+  it "refuses a symlink to identical key material without removing either path" do
+    create_source
+    path = state.fetch(:ssh_key)
+    File.rename(path, "#{path}.original")
+    File.symlink("#{path}.original", path)
+    expect { driver.destroy(state) }.to raise_error(Kitchen::ActionFailed, /key identity/)
+    expect(File.symlink?(path)).to be(true)
+    expect(File).to exist("#{path}.original")
+  end
+
+  it "rejects a substituted builder label before assigning any ID" do
+    stub_builder_create { |server, _creation| server["labels"] = { "created_by" => "test-kitchen" } }
+    expect { driver.create(state) }.to raise_error(Kitchen::ActionFailed, /identity/)
+    expect(state).not_to have_key(:server_id)
+    expect(a_request(:delete, server_url)).not_to have_been_made
+  end
+
+  it "checks the server action again after polling and guards cleanup" do
+    stub_builder_create { |_server, creation| creation["status"] = "running" }
+    unrelated = action_payload("resources" => [{ "type" => "server", "id" => 99 }])
+    stub_request(:get, "#{url}/actions/1001").to_return(json(action: unrelated))
+    stub_request(:get, server_url).to_return { json(server: source.merge("labels" => {})) }
+    expect { driver.create(state) }.to raise_error(Kitchen::ActionFailed, /create action/)
+    expect(a_request(:delete, server_url)).not_to have_been_made
+    expect(state[:hetzner_image_source]).not_to have_key(:complete)
   end
 end

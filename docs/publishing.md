@@ -43,6 +43,12 @@ package or marker installed by your suite. Keep these comparisons local.
 Existing servers created without `image_publish` still support ordinary
 create and destroy. They lack the ownership records required to publish.
 
+The driver records the intended server name and ownership label before
+creating resources. If creation fails with an unconfirmed server identity,
+keep the workspace and check the project against that receipt. Inspect the
+server and temporary key before any manual cleanup. The driver refuses to
+delete an unverified server or overwrite an incomplete builder.
+
 ## 2. Prepare the disposable guest and shut it down
 
 Preparation is an operator attestation. The driver cannot inspect a stopped

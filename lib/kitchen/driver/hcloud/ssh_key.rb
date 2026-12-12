@@ -58,19 +58,19 @@ module Kitchen
         # Fingerprint the exact bytes generated in memory, before the file
         # can be replaced. Never store the private key itself in state.
         def fingerprint
-          OpenSSL::Digest::SHA256.hexdigest(rsa.to_pem)
+          OpenSSL::Digest.hexdigest("SHA256", rsa.to_pem)
         end
 
         # Refuse a replacement, including a symlink to a copy of the key.
         def self.verify_file!(path, fingerprint)
-          File.open(path, File::RDONLY | File::NOFOLLOW | File::NONBLOCK) do |file|
-            if file.stat.file?
-              digest = OpenSSL::Digest::SHA256.new
-              file.binmode.each(8192) { |chunk| digest.update(chunk) }
-              return if digest.hexdigest == fingerprint
-            end
+          matches = File.open(path, File::RDONLY | File::NOFOLLOW | File::NONBLOCK) do |file|
+            next false unless file.stat.file?
+
+            digest = OpenSSL::Digest.new("SHA256")
+            file.binmode.each(8192) { |chunk| digest.update(chunk) }
+            digest.hexdigest == fingerprint
           end
-          raise ActionFailed, "The generated SSH key identity has changed. Check the local key and state"
+          raise ActionFailed, "The generated SSH key identity has changed. Check the local key and state" unless matches
         rescue SystemCallError, IOError
           raise ActionFailed.new("Cannot verify the generated SSH key identity. Check the local key and state", nil), cause: nil
         end

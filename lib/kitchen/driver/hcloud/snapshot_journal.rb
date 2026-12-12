@@ -22,11 +22,12 @@ module Kitchen
       # Keep a receipt beside the ephemeral key, independent of the API token.
       class SnapshotJournal
         # @param root [String] the Kitchen project directory
-        # @param request [String] the random publication ID recorded at create
-        def initialize(root, request)
+        # @param identity [Hash] the source identity recorded at create
+        def initialize(root, identity)
+          request = identity[:request]
           raise ActionFailed, "Missing snapshot request identity" unless /\A[0-9a-f]{32}\z/.match?(request.to_s)
 
-          @request = request
+          @intent = identity.slice(:name, :owner, :request, :description).transform_keys(&:to_s)
           @dir = File.join(root, ".kitchen", "hetzner")
           @path = File.join(@dir, "#{request}.json")
         end
@@ -34,7 +35,10 @@ module Kitchen
         # Create the initial receipt before a publish can be attempted.
         def start
           FileUtils.mkdir_p(@dir, mode: 0700)
-          File.open(@path, "wx", 0600) { |file| file.write(JSON.generate("phase" => "new", "request" => @request)) }
+          File.open(@path, "wx", 0600) do |file|
+            file.write(JSON.generate(@intent.merge("phase" => "new")))
+            file.fsync
+          end
         end
 
         # Serialise publication with cleanup, including direct driver calls.
@@ -65,7 +69,7 @@ module Kitchen
         private
 
         def valid?
-          return false unless @record.is_a?(Hash) && @record["request"] == @request
+          return false unless @record.is_a?(Hash) && @record.slice(*@intent.keys) == @intent
           return false unless %w{new submitted waiting ready failed}.include?(@record["phase"])
           return true unless %w{waiting ready}.include?(@record["phase"])
 

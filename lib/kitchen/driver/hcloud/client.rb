@@ -235,6 +235,7 @@ module Kitchen
         # @param action_hash [Hash] an action as returned by another API call
         # @param timeout [Integer] seconds to wait before giving up
         # @param interval [Integer] seconds between polls
+        # @yield [Hash] each fetched action for optional identity validation
         # @return [Hash] the completed action
         # @raise [ApiError] if the action fails or does not finish in time
         def wait_for_action(action_hash, timeout: ACTION_TIMEOUT, interval: ACTION_INTERVAL)
@@ -254,6 +255,7 @@ module Kitchen
 
             @sleeper.call(interval)
             current = action(current["id"])
+            yield current if block_given?
           end
 
           return current if current["status"] == "success"

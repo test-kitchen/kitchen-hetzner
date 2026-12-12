@@ -54,6 +54,8 @@ module Kitchen
 
         # Require the current verification and an explicit preparation attestation.
         def validate!(state, config, instance)
+          raise ActionFailed, "The Hetzner builder is incomplete" unless @source.identity[:complete] == true
+
           unless state[:last_action] == "verify" && state[:last_error].nil? && !state[:verification_in_progress] &&
               !state[:publication_cleanup_pending] && !state[:last_action_id].to_s.empty?
             raise ActionFailed, "Run kitchen verify successfully before publishing"
@@ -153,7 +155,7 @@ module Kitchen
           return false unless action["command"] == "create_image"
 
           resources = action["resources"]
-          return false unless resources.is_a?(Array) && resources.all? { |resource| resource.is_a?(Hash) }
+          return false unless resources.is_a?(Array) && resources.all?(Hash)
 
           links = resources.map { |resource| resource.values_at("type", "id") }
           server = ["server", @source.identity[:id]]

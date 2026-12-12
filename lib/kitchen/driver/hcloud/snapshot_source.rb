@@ -41,23 +41,6 @@ module Kitchen
           settings[:description]
         end
 
-        # Keep the snapshot request ID separate from the public server label.
-        def self.plan(config, instance)
-          { owner: SecureRandom.hex(16), request: SecureRandom.hex(16),
-            description: description(config, instance), instance: instance.name }
-        end
-
-        # Capture the actual server and system image, not a reusable slug.
-        def self.record!(config, state, plan, server)
-          identity = plan.merge(id: server["id"], name: server["name"], created: server["created"],
-            image: server.dig("image", "id"), architecture: server.dig("server_type", "architecture"),
-            key: state[:hetzner_ssh_key_id], path: state[:ssh_key])
-          SnapshotJournal.new(config[:kitchen_root] || Dir.pwd, plan[:request]).start
-          state[:hetzner_image_source] = identity
-        rescue SystemCallError, TypeError
-          raise ActionFailed.new("Could not record the Hetzner builder identity", nil), cause: nil
-        end
-
         # Refuse stale or substituted state before using any ID in an API path.
         def initialize(config, instance, state)
           @identity = state[:hetzner_image_source]
@@ -71,7 +54,7 @@ module Kitchen
           end
 
           SshKey.verify_file!(identity[:path], identity[:key_fingerprint])
-          @journal = SnapshotJournal.new(config[:kitchen_root] || Dir.pwd, identity[:request])
+          @journal = SnapshotJournal.new(config[:kitchen_root] || Dir.pwd, identity)
         end
 
         # Confirm the server has not been replaced, even during explicit teardown.
