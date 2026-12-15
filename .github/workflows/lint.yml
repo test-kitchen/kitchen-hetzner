@@ -9,3 +9,14 @@ jobs:
     uses: test-kitchen/.github/.github/workflows/lint-unit.yml@main
     with:
       ruby_versions: '["4.0"]'
+
+  final:
+    if: ${{ always() }}
+    needs: [lint-unit]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require each CI stage to pass
+        env:
+          LINT_UNIT_RESULT: ${{ needs.lint-unit.result }}
+        run: |
+          test "$LINT_UNIT_RESULT" = success
